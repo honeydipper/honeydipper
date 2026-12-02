@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	vault "github.com/hashicorp/vault/api"
 	approle "github.com/hashicorp/vault/api/auth/approle"
@@ -27,24 +28,222 @@ import (
 // ErrSecretKeyNotFound means the secret is found but the key is not found.
 var ErrSecretKeyNotFound = errors.New("secret key not found in the secret")
 
+// errEmptyServiceAccountToken means the configured service account token file
+// exists but holds no token at all. Such a file must not be handed to the vault
+// library as an empty token, see checkServiceAccountTokenFile.
+var errEmptyServiceAccountToken = errors.New("the service account token file is empty")
+
+// errServiceAccountTokenNotRegular means the configured service account token path
+// does not point at a regular file, see checkServiceAccountTokenFile.
+var errServiceAccountTokenNotRegular = errors.New("the service account token path is not a regular file")
+
 const (
 	scopedPlaceholder = "{SCOPED}"
 	scopedPrefixEnv   = "SECRET_PREFIX_"
 )
 
+// defaultServerName is used in messages when the config is not server specific.
+const defaultServerName = "default"
+
+// Kinds of resolved service account token sources.
+const (
+	tokenSourcePath    = "path"
+	tokenSourceEnv     = "env"
+	tokenSourceDefault = "default"
+)
+
 // vaultConfig holds vault connection configuration.
 type vaultConfig struct {
+	serverName  string
 	addr        string
 	token       string
 	k8sRole     string
 	appRoleID   string
 	appSecretID string
+
+	// k8sTokenPath is the file that holds the service account JWT used for the
+	// kubernetes auth login. k8sTokenEnv is the NAME of an environment variable
+	// that holds that JWT. Configure at most one of them; see
+	// resolveK8sTokenSource for the precedence.
+	k8sTokenPath string
+	k8sTokenEnv  string
 }
 
-// getVaultConfig retrieves vault configuration from driver options or environment variables.
-// If serverName is provided, it looks for "data.<serverName>.*" configs, otherwise uses "data.*".
+// describeServer returns a human readable identifier for the configured server.
+func (c vaultConfig) describeServer() string {
+	name := c.serverName
+	if name == "" {
+		name = defaultServerName
+	}
+
+	return fmt.Sprintf("vault server %q", name)
+}
+
+// tokenSourceWarned remembers which servers have already been warned about setting
+// both k8sTokenPath and k8sTokenEnv. The configuration is read and the token source
+// resolved on every RPC, so without this the very same warning would be logged on
+// every single call.
+var (
+	tokenSourceWarnMu sync.Mutex
+	tokenSourceWarned = map[string]struct{}{}
+)
+
+// warnTokenSourceConflictOnce logs the "both knobs are set" warning once per
+// server.
+func warnTokenSourceConflictOnce(cfg vaultConfig) {
+	if dipper.Logger == nil {
+		return
+	}
+
+	server := cfg.describeServer()
+
+	tokenSourceWarnMu.Lock()
+	_, warned := tokenSourceWarned[server]
+	tokenSourceWarned[server] = struct{}{}
+	tokenSourceWarnMu.Unlock()
+
+	if warned {
+		return
+	}
+
+	dipper.Logger.Warningf(
+		"%s sets both k8sTokenPath (%q) and k8sTokenEnv (%q), using k8sTokenPath; unset one of them",
+		server, cfg.k8sTokenPath, cfg.k8sTokenEnv,
+	)
+}
+
+// resetTokenSourceWarnings forgets the already warned servers. It exists so tests
+// do not depend on each other, production code never calls it.
+func resetTokenSourceWarnings() {
+	tokenSourceWarnMu.Lock()
+	tokenSourceWarned = map[string]struct{}{}
+	tokenSourceWarnMu.Unlock()
+}
+
+// k8sTokenSource is the resolved location of the service account JWT used for the
+// kubernetes auth login. kind is one of the tokenSource* constants, value is the file
+// path or the environment variable name, and is empty for the library default, whose
+// location this driver deliberately does not know.
+type k8sTokenSource struct {
+	kind  string
+	value string
+}
+
+// describe renders the source for error messages. It names where the token is
+// expected to be found and never the token itself.
+func (s k8sTokenSource) describe() string {
+	switch s.kind {
+	case tokenSourcePath:
+		return fmt.Sprintf("token file %q", s.value)
+	case tokenSourceEnv:
+		return fmt.Sprintf("token env var %q", s.value)
+	default:
+		return "library default service account token"
+	}
+}
+
+// loginOptions converts the resolved source into the kubernetes auth login options.
+//
+// A configured source is translated into the hashicorp library's own option, so the
+// token is read by upstream code and any upstream change to where or how it is read
+// is inherited instead of being duplicated here. For the library default no option is
+// passed at all, so the library resolves its own default exactly as it did before
+// these knobs existed; its error message covers the case where there is no such token.
+//
+// The configured file is only stat'ed here, never read. WithServiceAccountTokenPath
+// accepts a 0 byte file without an error: it sets the token field to "" and the
+// NewKubernetesAuth gate that reads the default path while that field is empty then
+// kicks in, so a momentarily empty projected token file would make the driver present
+// the apiserver audience token to vault while the resolution above still named the
+// configured path. A stat costs nothing, keeps the reading in the library, and turns
+// that into an error naming what actually failed.
+func (s k8sTokenSource) loginOptions() ([]auth.LoginOption, error) {
+	switch s.kind {
+	case tokenSourcePath:
+		if err := checkServiceAccountTokenFile(s.value); err != nil {
+			return nil, err
+		}
+
+		return []auth.LoginOption{auth.WithServiceAccountTokenPath(s.value)}, nil
+	case tokenSourceEnv:
+		return []auth.LoginOption{auth.WithServiceAccountTokenEnv(s.value)}, nil
+	default:
+		return nil, nil
+	}
+}
+
+// checkServiceAccountTokenFile verifies that path is an existing regular file with
+// something in it, without reading the token. It exists only to close the 0 byte hole
+// described in loginOptions; the read itself stays in the vault library.
+func checkServiceAccountTokenFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("unable to stat the service account token file: %w", err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q", errServiceAccountTokenNotRegular, path)
+	}
+
+	if info.Size() == 0 {
+		return fmt.Errorf("%w: %q", errEmptyServiceAccountToken, path)
+	}
+
+	return nil
+}
+
+// resolveK8sTokenSource applies the precedence k8sTokenPath -> k8sTokenEnv ->
+// library default.
+//
+// WithServiceAccountTokenPath and WithServiceAccountTokenEnv both end up writing the
+// same KubernetesAuth field, and the library only falls back to its own default while
+// that field is still empty, so handing the library more than one option would make
+// the last variadic option silently win. Resolving the choice here keeps it explicit
+// and lets us warn when both knobs are set; the warning is throttled to once per
+// server because this runs on every RPC.
+func resolveK8sTokenSource(cfg vaultConfig) k8sTokenSource {
+	switch {
+	case cfg.k8sTokenPath != "" && cfg.k8sTokenEnv != "":
+		warnTokenSourceConflictOnce(cfg)
+
+		return k8sTokenSource{kind: tokenSourcePath, value: cfg.k8sTokenPath}
+	case cfg.k8sTokenPath != "":
+		return k8sTokenSource{kind: tokenSourcePath, value: cfg.k8sTokenPath}
+	case cfg.k8sTokenEnv != "":
+		return k8sTokenSource{kind: tokenSourceEnv, value: cfg.k8sTokenEnv}
+	default:
+		return k8sTokenSource{kind: tokenSourceDefault}
+	}
+}
+
+// getVaultConfig retrieves vault configuration from driver options or environment
+// variables.
+//
+// A key is looked up in exactly one option location, and serverName picks it: with a
+// server name the location is "data.<serverName>.<key>", otherwise "data.<key>".
+// The two are not chained; dipper.GetMapData is a plain path walk over the staged
+// configuration, so "data.<key>" is never consulted when a server name is given.
+// When that option is missing or empty, the key's environment variable is used:
+//
+//	key                option                             env
+//	addr               data[.<server>].addr               VAULT_ADDR
+//	token              data[.<server>].token              VAULT_TOKEN
+//	k8sRole            data[.<server>].k8sRole            VAULT_K8S_ROLE
+//	k8sTokenPath       data[.<server>].k8sTokenPath       VAULT_K8S_TOKEN_PATH
+//	k8sTokenEnv        data[.<server>].k8sTokenEnv        VAULT_K8S_TOKEN_ENV
+//	approle.role_id    data[.<server>].approle.role_id    VAULT_ROLE_ID
+//	approle.secret_id  data[.<server>].approle.secret_id  VAULT_SECRET_ID
+//
+// So an operator using named servers (paths like "vault1:secret/data/app") has to
+// configure data.vault1.*, a bare data.k8sTokenPath only covers the unnamed server.
+//
+// k8sTokenPath and k8sTokenEnv exist so a pod can keep a vault audience token
+// somewhere other than the hashicorp library's own default service account token
+// path. Set only one of them: when both are configured k8sTokenPath wins and a
+// warning is logged once per server. When neither is set no login option is passed
+// at all, so the library resolves its own default exactly as it did before.
 func getVaultConfig(serverName string) vaultConfig {
-	cfg := vaultConfig{}
+	cfg := vaultConfig{serverName: serverName}
 	keyPrefix := "data."
 	if serverName != "" {
 		keyPrefix = "data." + serverName + "."
@@ -65,6 +264,16 @@ func getVaultConfig(serverName string) vaultConfig {
 		cfg.k8sRole = os.Getenv("VAULT_K8S_ROLE")
 	}
 
+	cfg.k8sTokenPath, _ = dipper.GetMapDataStr(driver.Options, keyPrefix+"k8sTokenPath")
+	if cfg.k8sTokenPath == "" {
+		cfg.k8sTokenPath = os.Getenv("VAULT_K8S_TOKEN_PATH")
+	}
+
+	cfg.k8sTokenEnv, _ = dipper.GetMapDataStr(driver.Options, keyPrefix+"k8sTokenEnv")
+	if cfg.k8sTokenEnv == "" {
+		cfg.k8sTokenEnv = os.Getenv("VAULT_K8S_TOKEN_ENV")
+	}
+
 	cfg.appRoleID, _ = dipper.GetMapDataStr(driver.Options, keyPrefix+"approle.role_id")
 	if cfg.appRoleID == "" {
 		cfg.appRoleID = os.Getenv("VAULT_ROLE_ID")
@@ -79,20 +288,74 @@ func getVaultConfig(serverName string) vaultConfig {
 }
 
 // createVaultClient creates and authenticates a vault client using the provided configuration.
-func createVaultClient(ctx context.Context, cfg vaultConfig) *vault.Client {
+//
+// The client is deliberately built on every RPC instead of being cached, because
+// that is what makes projected service account token rotation work.
+//
+// For the kubernetes auth login the service account token source is resolved and
+// sanity checked here, and reported through the returned error, so a pod with no
+// usable token gets a diagnosable error naming the server, the role and the
+// configured source.
+//
+// The error contract is deliberately mixed: the k8sRole branch returns errors, while
+// the other two branches keep their pre-existing panicking behaviour (the client
+// constructor and the approle login still go through dipper.Must). Only the k8s
+// branch is in scope here, and leaving the other two untouched is what keeps
+// approle and static token behaviour unchanged.
+func createVaultClient(ctx context.Context, cfg vaultConfig) (*vault.Client, error) {
 	c := vault.DefaultConfig()
 	c.Address = cfg.addr
 	client := dipper.Must(vault.NewClient(c)).(*vault.Client)
 
 	switch {
 	case cfg.k8sRole != "":
-		k8sAuth := dipper.Must(auth.NewKubernetesAuth(cfg.k8sRole)).(*auth.KubernetesAuth)
-		_ = dipper.Must(client.Auth().Login(ctx, k8sAuth))
+		source := resolveK8sTokenSource(cfg)
+
+		options, err := source.loginOptions()
+		if err != nil {
+			return nil, fmt.Errorf(
+				"failed to set up kubernetes auth for %s (role %q, %s): %w",
+				cfg.describeServer(), cfg.k8sRole, source.describe(), err,
+			)
+		}
+
+		k8sAuth, err := auth.NewKubernetesAuth(cfg.k8sRole, options...)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"failed to set up kubernetes auth for %s (role %q, %s): %w",
+				cfg.describeServer(), cfg.k8sRole, source.describe(), err,
+			)
+		}
+
+		if _, err := client.Auth().Login(ctx, k8sAuth); err != nil {
+			return nil, fmt.Errorf(
+				"failed to log in to %s with kubernetes auth (role %q, %s): %w",
+				cfg.describeServer(), cfg.k8sRole, source.describe(), err,
+			)
+		}
 	case cfg.appRoleID != "":
 		appRoleAuth := dipper.Must(approle.NewAppRoleAuth(cfg.appRoleID, &approle.SecretID{FromString: cfg.appSecretID})).(*approle.AppRoleAuth)
 		_ = dipper.Must(client.Auth().Login(ctx, appRoleAuth))
 	default:
 		client.SetToken(cfg.token)
+	}
+
+	return client, nil
+}
+
+// mustCreateVaultClient is createVaultClient for the RPC handlers, which report
+// failures by panicking. The panic is deliberate and safe: the rpc router in
+// pkg/dipper/rpc.go wraps every handler in a defer/recover and turns a recovered
+// panic into an error reply, and the NoWait path goes through SafeExitOnError, so
+// the RPC caller sees exactly the reply it saw before this change. The gain over
+// the old code is the content of that reply, which now names the server, the role
+// and the resolved token source. Not panicking here would mean returning a nil
+// client and trading this recovered panic for a nil pointer panic inside the
+// handler.
+func mustCreateVaultClient(ctx context.Context, cfg vaultConfig) *vault.Client {
+	client, err := createVaultClient(ctx, cfg)
+	if err != nil {
+		panic(err)
 	}
 
 	return client
@@ -291,7 +554,7 @@ func lookup(msg *dipper.Message) {
 		client, found := clients[serverName]
 		if !found {
 			cfg := getVaultConfig(serverName)
-			client = createVaultClient(ctx, cfg)
+			client = mustCreateVaultClient(ctx, cfg)
 			clients[serverName] = client
 		}
 
@@ -325,7 +588,7 @@ func set(msg *dipper.Message) {
 	ctx, cancel := driver.GetContext(msg)
 	defer cancel()
 
-	client := createVaultClient(ctx, cfg)
+	client := mustCreateVaultClient(ctx, cfg)
 
 	// Get existing secret data and merge with new key-value
 	var data map[string]interface{}
@@ -358,7 +621,7 @@ func listKeys(msg *dipper.Message) {
 	ctx, cancel := driver.GetContext(msg)
 	defer cancel()
 
-	client := createVaultClient(ctx, cfg)
+	client := mustCreateVaultClient(ctx, cfg)
 
 	secret := dipper.Must(client.KVv2(mount).Get(ctx, path)).(*vault.KVSecret)
 
@@ -381,7 +644,7 @@ func listSecrets(msg *dipper.Message) {
 	ctx, cancel := driver.GetContext(msg)
 	defer cancel()
 
-	client := createVaultClient(ctx, cfg)
+	client := mustCreateVaultClient(ctx, cfg)
 
 	listPath := buildMetadataListPath(mount, path)
 	listed := dipper.Must(client.Logical().ListWithContext(ctx, listPath)).(*vault.Secret)
@@ -423,7 +686,7 @@ func deleteKey(msg *dipper.Message) {
 	ctx, cancel := driver.GetContext(msg)
 	defer cancel()
 
-	client := createVaultClient(ctx, cfg)
+	client := mustCreateVaultClient(ctx, cfg)
 	secret := dipper.Must(client.KVv2(mount).Get(ctx, path)).(*vault.KVSecret)
 
 	updatedData, err := deleteSecretKey(secret.Data, key)
@@ -451,7 +714,7 @@ func deleteSecret(msg *dipper.Message) {
 	ctx, cancel := driver.GetContext(msg)
 	defer cancel()
 
-	client := createVaultClient(ctx, cfg)
+	client := mustCreateVaultClient(ctx, cfg)
 	_ = dipper.Must(client.KVv2(mount).DeleteMetadata(ctx, path))
 
 	msg.Reply <- dipper.Message{
