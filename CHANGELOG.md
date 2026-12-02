@@ -1,3 +1,10 @@
+# [4.1.0-dev.1](https://github.com/honeydipper/honeydipper/compare/v4.0.0...v4.1.0-dev.1) (2026-12-02)
+
+
+### Features
+
+* **drivers:** make the vault kubernetes auth token source configurable ([#906](https://github.com/honeydipper/honeydipper/issues/906)) ([29dfb08](https://github.com/honeydipper/honeydipper/commit/29dfb08d1919b8d459bb14b7ac3625e860ad26ad))
+
 # [4.0.0](https://github.com/honeydipper/honeydipper/compare/v3.10.0...v4.0.0) (2026-11-13)
 
 
