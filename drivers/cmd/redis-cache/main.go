@@ -84,6 +84,7 @@ func main() {
 	driver.RPCHandlers["hmget"] = hmget
 	driver.RPCHandlers["stream_hset"] = streamHset
 	driver.RPCHandlers["stream_hvals"] = streamHvals
+	driver.Commands["service_health"] = serviceHealth
 	driver.Run()
 }
 
